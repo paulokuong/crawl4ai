@@ -1,32 +1,63 @@
-import re  # Point 1: Pre-Compile Regular Expressions
+import re
+from itertools import chain
 from abc import ABC, abstractmethod
 from typing import Dict, Any, Optional
 from bs4 import BeautifulSoup
-from concurrent.futures import ThreadPoolExecutor
-import asyncio, requests, re, os
-from .config import *
-from bs4 import element, NavigableString, Comment
+import asyncio
+import requests
+from .config import (
+    MIN_WORD_THRESHOLD,
+    IMAGE_DESCRIPTION_MIN_WORD_THRESHOLD,
+    IMAGE_SCORE_THRESHOLD,
+    ONLY_TEXT_ELIGIBLE_TAGS,
+    IMPORTANT_ATTRS,
+    SOCIAL_MEDIA_DOMAINS,
+)
+from bs4 import NavigableString, Comment
+from bs4 import PageElement, Tag
 from urllib.parse import urljoin
 from requests.exceptions import InvalidSchema
-# from .content_cleaning_strategy import ContentCleaningStrategy
-from .content_filter_strategy import RelevantContentFilter, BM25ContentFilter#, HeuristicContentFilter
-from .markdown_generation_strategy import MarkdownGenerationStrategy, DefaultMarkdownGenerationStrategy
-from .models import MarkdownGenerationResult
 from .utils import (
-    sanitize_input_encode,
-    sanitize_html,
     extract_metadata,
-    InvalidCSSSelectorError,
-    CustomHTML2Text,
     normalize_url,
-    is_external_url    
+    is_external_url,
+    get_base_domain,
+    extract_metadata_using_lxml,
+    extract_page_context,
+    calculate_link_intrinsic_score,
 )
-from .tools import profile_and_time
+from lxml import etree
+from lxml import html as lhtml
+from typing import List
+from .models import ScrapingResult, MediaItem, Link, Media, Links
+import copy
 
 # Pre-compile regular expressions for Open Graph and Twitter metadata
-OG_REGEX = re.compile(r'^og:')
-TWITTER_REGEX = re.compile(r'^twitter:')
+OG_REGEX = re.compile(r"^og:")
+TWITTER_REGEX = re.compile(r"^twitter:")
 DIMENSION_REGEX = re.compile(r"(\d+)(\D*)")
+
+
+# Function to parse srcset
+def parse_srcset(s: str) -> List[Dict]:
+    if not s:
+        return []
+    variants = []
+    for part in s.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        parts = part.split()
+        if len(parts) >= 1:
+            url = parts[0]
+            width = (
+                parts[1].rstrip("w").split('.')[0]
+                if len(parts) > 1 and parts[1].endswith("w")
+                else None
+            )
+            variants.append({"url": url, "width": width})
+    return variants
+
 
 # Function to parse image height/width value and units
 def parse_dimension(dimension):
@@ -35,608 +66,820 @@ def parse_dimension(dimension):
         match = DIMENSION_REGEX.match(dimension)
         if match:
             number = int(match.group(1))
-            unit = match.group(2) or 'px'  # Default unit is 'px' if not specified
+            unit = match.group(2) or "px"  # Default unit is 'px' if not specified
             return number, unit
     return None, None
 
+
 # Fetch image file metadata to extract size and extension
 def fetch_image_file_size(img, base_url):
-    #If src is relative path construct full URL, if not it may be CDN URL
-    img_url = urljoin(base_url,img.get('src'))
+    # If src is relative path construct full URL, if not it may be CDN URL
+    img_url = urljoin(base_url, img.get("src"))
     try:
         response = requests.head(img_url)
         if response.status_code == 200:
-            return response.headers.get('Content-Length',None)
+            return response.headers.get("Content-Length", None)
         else:
             print(f"Failed to retrieve file size for {img_url}")
             return None
-    except InvalidSchema as e:
+    except InvalidSchema:
         return None
     finally:
         return
 
+
 class ContentScrapingStrategy(ABC):
     @abstractmethod
-    def scrap(self, url: str, html: str, **kwargs) -> Dict[str, Any]:
+    def scrap(self, url: str, html: str, **kwargs) -> ScrapingResult:
         pass
 
     @abstractmethod
-    async def ascrap(self, url: str, html: str, **kwargs) -> Dict[str, Any]:
+    async def ascrap(self, url: str, html: str, **kwargs) -> ScrapingResult:
         pass
 
-class WebScrapingStrategy(ContentScrapingStrategy):
+
+class LXMLWebScrapingStrategy(ContentScrapingStrategy):
+    """
+    LXML-based implementation for fast web content scraping.
+    
+    This is the primary scraping strategy in Crawl4AI, providing high-performance
+    HTML parsing and content extraction using the lxml library.
+    
+    Note: WebScrapingStrategy is now an alias for this class to maintain
+    backward compatibility.
+    """
     def __init__(self, logger=None):
         self.logger = logger
+        self.DIMENSION_REGEX = re.compile(r"(\d+)(\D*)")
+        self.BASE64_PATTERN = re.compile(r'data:image/[^;]+;base64,([^"]+)')
 
     def _log(self, level, message, tag="SCRAPE", **kwargs):
         """Helper method to safely use logger."""
         if self.logger:
             log_method = getattr(self.logger, level)
             log_method(message=message, tag=tag, **kwargs)
-                
-    def scrap(self, url: str, html: str, **kwargs) -> Dict[str, Any]:
-        return self._get_content_of_website_optimized(url, html, is_async=False, **kwargs)
 
-    async def ascrap(self, url: str, html: str, **kwargs) -> Dict[str, Any]:
-        return await asyncio.to_thread(self._get_content_of_website_optimized, url, html, **kwargs)
-
-
-    def _generate_markdown_content(self, 
-                                 cleaned_html: str,
-                                 html: str,
-                                 url: str,
-                                 success: bool,
-                                 **kwargs) -> Dict[str, Any]:
-        """Generate markdown content using either new strategy or legacy method.
-        
-        Args:
-            cleaned_html: Sanitized HTML content
-            html: Original HTML content
-            url: Base URL of the page
-            success: Whether scraping was successful
-            **kwargs: Additional options including:
-                - markdown_generator: Optional[MarkdownGenerationStrategy]
-                - html2text: Dict[str, Any] options for HTML2Text
-                - content_filter: Optional[RelevantContentFilter]
-                - fit_markdown: bool
-                - fit_markdown_user_query: Optional[str]
-                - fit_markdown_bm25_threshold: float
-        
-        Returns:
-            Dict containing markdown content in various formats
+    def scrap(self, url: str, html: str, **kwargs) -> ScrapingResult:
         """
-        markdown_generator: Optional[MarkdownGenerationStrategy] = kwargs.get('markdown_generator', DefaultMarkdownGenerationStrategy())
-        
-        if markdown_generator:
-            try:
-                markdown_result: MarkdownGenerationResult = markdown_generator.generate_markdown(
-                    cleaned_html=cleaned_html,
-                    base_url=url,
-                    html2text_options=kwargs.get('html2text', {}),
-                    content_filter=kwargs.get('content_filter', None)
-                )
-                
-                return {
-                    'markdown': markdown_result.raw_markdown,  
-                    'fit_markdown': markdown_result.fit_markdown or "Set flag 'fit_markdown' to True to get cleaned HTML content.",
-                    'fit_html': markdown_result.fit_html or "Set flag 'fit_markdown' to True to get cleaned HTML content.",
-                    'markdown_v2': markdown_result
-                }
-            except Exception as e:
-                self._log('error',
-                    message="Error using new markdown generation strategy: {error}",
-                    tag="SCRAPE",
-                    params={"error": str(e)}
-                )
-                markdown_generator = None
-                return {
-                    'markdown': f"Error using new markdown generation strategy: {str(e)}",
-                    'fit_markdown': "Set flag 'fit_markdown' to True to get cleaned HTML content.",
-                    'fit_html': "Set flag 'fit_markdown' to True to get cleaned HTML content.",
-                    'markdown_v2': None                    
-                }
+        Main entry point for content scraping.
 
-        # Legacy method
-        h = CustomHTML2Text()
-        h.update_params(**kwargs.get('html2text', {}))            
-        markdown = h.handle(cleaned_html)
-        markdown = markdown.replace('    ```', '```')
-        
-        fit_markdown = "Set flag 'fit_markdown' to True to get cleaned HTML content."
-        fit_html = "Set flag 'fit_markdown' to True to get cleaned HTML content."
-        
-        if kwargs.get('content_filter', None) or kwargs.get('fit_markdown', False):
-            content_filter = kwargs.get('content_filter', None)
-            if not content_filter:
-                content_filter = BM25ContentFilter(
-                    user_query=kwargs.get('fit_markdown_user_query', None),
-                    bm25_threshold=kwargs.get('fit_markdown_bm25_threshold', 1.0)
-                )
-            fit_html = content_filter.filter_content(html)
-            fit_html = '\n'.join('<div>{}</div>'.format(s) for s in fit_html)
-            fit_markdown = h.handle(fit_html)
+        Args:
+            url (str): The URL of the page to scrape.
+            html (str): The HTML content of the page.
+            **kwargs: Additional keyword arguments.
 
-        markdown_v2 = MarkdownGenerationResult(
-            raw_markdown=markdown,
-            markdown_with_citations=markdown,
-            references_markdown=markdown,
-            fit_markdown=fit_markdown
+        Returns:
+            ScrapingResult: A structured result containing the scraped content.
+        """
+        actual_url = kwargs.get("redirected_url", url)
+        raw_result = self._scrap(actual_url, html, **kwargs)
+        if raw_result is None:
+            return ScrapingResult(
+                cleaned_html="",
+                success=False,
+                media=Media(),
+                links=Links(),
+                metadata={},
+            )
+
+        # Convert media items
+        media = Media(
+            images=[
+                MediaItem(**img)
+                for img in raw_result.get("media", {}).get("images", [])
+                if img
+            ],
+            videos=[
+                MediaItem(**vid)
+                for vid in raw_result.get("media", {}).get("videos", [])
+                if vid
+            ],
+            audios=[
+                MediaItem(**aud)
+                for aud in raw_result.get("media", {}).get("audios", [])
+                if aud
+            ],
+            tables=raw_result.get("media", {}).get("tables", [])
         )
-        
+
+        # Convert links
+        links = Links(
+            internal=[
+                Link(**link)
+                for link in raw_result.get("links", {}).get("internal", [])
+                if link
+            ],
+            external=[
+                Link(**link)
+                for link in raw_result.get("links", {}).get("external", [])
+                if link
+            ],
+        )
+
+        return ScrapingResult(
+            cleaned_html=raw_result.get("cleaned_html", ""),
+            success=raw_result.get("success", False),
+            media=media,
+            links=links,
+            metadata=raw_result.get("metadata", {}),
+        )
+
+    async def ascrap(self, url: str, html: str, **kwargs) -> ScrapingResult:
+        """
+        Main entry point for asynchronous content scraping.
+
+        Args:
+            url (str): The URL of the page to scrape.
+            html (str): The HTML content of the page.
+            **kwargs: Additional keyword arguments.
+
+        Returns:
+            ScrapingResult: A structured result containing the scraped content.
+        """
+        return await asyncio.to_thread(self.scrap, url, html, **kwargs)
+
+    def process_element(self, url, element: lhtml.HtmlElement, **kwargs) -> Dict[str, Any]:
+        """
+        Process an HTML element.
+
+        How it works:
+        1. Check if the element is an image, video, or audio.
+        2. Extract the element's attributes and content.
+        3. Process the element based on its type.
+        4. Return the processed element information.
+
+        Args:
+            url (str): The URL of the page containing the element.
+            element (lhtml.HtmlElement): The HTML element to process.
+            **kwargs: Additional keyword arguments.
+
+        Returns:
+            dict: A dictionary containing the processed element information.
+        """
+        media = {"images": [], "videos": [], "audios": [], "tables": []}
+        internal_links_dict = {}
+        external_links_dict = {}
+        self._process_element(
+            url, element, media, internal_links_dict, external_links_dict, **kwargs
+        )
         return {
-            'markdown': markdown,
-            'fit_markdown': fit_markdown,
-            'fit_html': fit_html,
-            'markdown_v2' : markdown_v2
+            "media": media,
+            "internal_links_dict": internal_links_dict,
+            "external_links_dict": external_links_dict,
         }
 
+    def _process_element(
+        self,
+        url: str,
+        element: lhtml.HtmlElement,
+        media: Dict[str, List],
+        internal_links_dict: Dict[str, Any],
+        external_links_dict: Dict[str, Any],
+        page_context: dict = None,
+        **kwargs,
+    ) -> bool:
+        base_domain = kwargs.get("base_domain", get_base_domain(url))
+        exclude_domains = set(kwargs.get("exclude_domains", []))
 
-    def _get_content_of_website_optimized(self, url: str, html: str, word_count_threshold: int = MIN_WORD_THRESHOLD, css_selector: str = None, **kwargs) -> Dict[str, Any]:
-        success = True
+        # Process links
+        try:
+            base_element = element.xpath("//head/base[@href]")
+            if base_element:
+                base_href = base_element[0].get("href", "").strip()
+                if base_href:
+                    url = base_href
+        except Exception as e:
+            self._log("error", f"Error extracting base URL: {str(e)}", "SCRAPE")
+            pass
+
+        for link in element.xpath(".//a[@href]"):
+            href = link.get("href", "").strip()
+            if not href:
+                continue
+
+            try:
+                normalized_href = normalize_url(
+                    href, url,
+                    preserve_https=kwargs.get('preserve_https_for_internal_links', False),
+                    original_scheme=kwargs.get('original_scheme')
+                )
+                link_data = {
+                    "href": normalized_href,
+                    "text": link.text_content().strip(),
+                    "title": link.get("title", "").strip(),
+                    "base_domain": base_domain,
+                }
+                
+                # Add intrinsic scoring if enabled
+                if kwargs.get("score_links", False) and page_context is not None:
+                    try:
+                        intrinsic_score = calculate_link_intrinsic_score(
+                            link_text=link_data["text"],
+                            url=normalized_href,
+                            title_attr=link_data["title"],
+                            class_attr=link.get("class", ""),
+                            rel_attr=link.get("rel", ""),
+                            page_context=page_context
+                        )
+                        link_data["intrinsic_score"] = intrinsic_score
+                    except Exception:
+                        # Fail gracefully - assign default score
+                        link_data["intrinsic_score"] = 0
+                else:
+                    # No scoring enabled - assign infinity (all links equal priority)
+                    link_data["intrinsic_score"] = 0
+
+                is_external = is_external_url(normalized_href, base_domain)
+                if is_external:
+                    link_base_domain = get_base_domain(normalized_href)
+                    link_data["base_domain"] = link_base_domain
+                    if (
+                        kwargs.get("exclude_external_links", False)
+                        or link_base_domain in exclude_domains
+                    ):
+                        link.getparent().remove(link)
+                        continue
+
+                    if normalized_href not in external_links_dict:
+                        external_links_dict[normalized_href] = link_data
+                else:
+                    if normalized_href not in internal_links_dict:
+                        internal_links_dict[normalized_href] = link_data
+
+            except Exception as e:
+                self._log("error", f"Error processing link: {str(e)}", "SCRAPE")
+                continue
+
+        # Process images
+        images = element.xpath(".//img")
+        total_images = len(images)
+
+        for idx, img in enumerate(images):
+            src = img.get("src") or ""
+            img_domain = get_base_domain(src)
+
+            # Decide if we need to exclude this image
+            # 1) If its domain is in exclude_domains, remove.
+            # 2) Or if exclude_external_images=True and it's an external domain, remove.
+            if (img_domain in exclude_domains) or (
+                kwargs.get("exclude_external_images", False)
+                and is_external_url(src, base_domain)
+            ):
+                parent = img.getparent()
+                if parent is not None:
+                    parent.remove(img)
+                continue
+
+            # Otherwise, process the image as usual.
+            try:
+                processed_images = self.process_image(
+                    img, url, idx, total_images, **kwargs
+                )
+                if processed_images:
+                    media["images"].extend(processed_images)
+            except Exception as e:
+                self._log("error", f"Error processing image: {str(e)}", "SCRAPE")
+
+        # Process videos and audios
+        for media_type in ["video", "audio"]:
+            for elem in element.xpath(f".//{media_type}"):
+                media_info = {
+                    "src": elem.get("src"),
+                    "alt": elem.get("alt"),
+                    "type": media_type,
+                    "description": self.find_closest_parent_with_useful_text(
+                        elem, **kwargs
+                    ),
+                }
+                media[f"{media_type}s"].append(media_info)
+
+                # Process source tags within media elements
+                for source in elem.xpath(".//source"):
+                    if src := source.get("src"):
+                        media[f"{media_type}s"].append({**media_info, "src": src})
+
+        # Clean up unwanted elements
+        if kwargs.get("remove_forms", False):
+            for form in element.xpath(".//form"):
+                form.getparent().remove(form)
+
+        if excluded_tags := kwargs.get("excluded_tags", []):
+            for tag in excluded_tags:
+                for elem in element.xpath(f".//{tag}"):
+                    elem.getparent().remove(elem)
+
+        if excluded_selector := kwargs.get("excluded_selector", ""):
+            try:
+                for elem in element.cssselect(excluded_selector):
+                    elem.getparent().remove(elem)
+            except Exception:
+                pass  # Invalid selector
+
+        return True
+
+    def find_closest_parent_with_useful_text(
+        self, element: lhtml.HtmlElement, **kwargs
+    ) -> Optional[str]:
+        image_description_min_word_threshold = kwargs.get(
+            "image_description_min_word_threshold", IMAGE_DESCRIPTION_MIN_WORD_THRESHOLD
+        )
+        current = element
+        while current is not None:
+            if (
+                current.text
+                and len(current.text_content().split())
+                >= image_description_min_word_threshold
+            ):
+                return current.text_content().strip()
+            current = current.getparent()
+        return None
+
+    def flatten_nested_elements(self, element: lhtml.HtmlElement) -> lhtml.HtmlElement:
+        """Flatten nested elements of the same type in LXML tree"""
+        if len(element) == 1 and element.tag == element[0].tag:
+            return self.flatten_nested_elements(element[0])
+
+        for child in element:
+            child_idx = element.index(child)
+            flattened_child = self.flatten_nested_elements(child)
+            if flattened_child is not child:  # Only replace if actually flattened
+                element[child_idx] = flattened_child
+
+        return element
+
+    def process_image(
+        self, img: lhtml.HtmlElement, url: str, index: int, total_images: int, **kwargs
+    ) -> Optional[List[Dict]]:
+        # Quick validation checks
+        style = img.get("style", "")
+        alt = img.get("alt", "")
+        src = img.get("src", "")
+        data_src = img.get("data-src", "")
+        srcset = img.get("srcset", "")
+        data_srcset = img.get("data-srcset", "")
+
+        if "display:none" in style:
+            return None
+
+        parent = img.getparent()
+        if parent.tag in ["button", "input"]:
+            return None
+
+        parent_classes = parent.get("class", "").split()
+        if any(
+            "button" in cls or "icon" in cls or "logo" in cls for cls in parent_classes
+        ):
+            return None
+
+        # If src is in class or alt, likely an icon
+        if (src and any(c in src for c in ["button", "icon", "logo"])) or (
+            alt and any(c in alt for c in ["button", "icon", "logo"])
+        ):
+            return None
+
+        # Score calculation
+        score = 0
+        if (width := img.get("width")) and width.isdigit():
+            score += 1 if int(width) > 150 else 0
+        if (height := img.get("height")) and height.isdigit():
+            score += 1 if int(height) > 150 else 0
+        if alt:
+            score += 1
+        score += index / total_images < 0.5
+
+        # Check formats in all possible sources
+        image_formats = {"jpg", "jpeg", "png", "webp", "avif", "gif"}
+        detected_format = None
+        for url in [src, data_src, srcset, data_srcset]:
+            if url:
+                format_matches = [fmt for fmt in image_formats if fmt in url.lower()]
+                if format_matches:
+                    detected_format = format_matches[0]
+                    score += 1
+                    break
+
+        if srcset or data_srcset:
+            score += 1
+
+        if picture := img.xpath("./ancestor::picture[1]"):
+            score += 1
+
+        if score <= kwargs.get("image_score_threshold", IMAGE_SCORE_THRESHOLD):
+            return None
+
+        # Process image variants
+        unique_urls = set()
+        image_variants = []
+        base_info = {
+            "alt": alt,
+            "desc": self.find_closest_parent_with_useful_text(img, **kwargs),
+            "score": score,
+            "type": "image",
+            "group_id": index,
+            "format": detected_format,
+        }
+
+        def add_variant(src: str, width: Optional[str] = None):
+            if src and not src.startswith("data:") and src not in unique_urls:
+                unique_urls.add(src)
+                variant = {**base_info, "src": src}
+                if width:
+                    variant["width"] = width
+                image_variants.append(variant)
+
+        # Add variants from different sources
+        add_variant(src)
+        add_variant(data_src)
+
+        for srcset_attr in [srcset, data_srcset]:
+            if srcset_attr:
+                for source in parse_srcset(srcset_attr):
+                    add_variant(source["url"], source["width"])
+
+        # Handle picture element
+        if picture:
+            for source in picture[0].xpath(".//source[@srcset]"):
+                if source_srcset := source.get("srcset"):
+                    for src_data in parse_srcset(source_srcset):
+                        add_variant(src_data["url"], src_data["width"])
+
+        # Check framework-specific attributes
+        for attr, value in img.attrib.items():
+            if (
+                attr.startswith("data-")
+                and ("src" in attr or "srcset" in attr)
+                and "http" in value
+            ):
+                add_variant(value)
+
+        return image_variants if image_variants else None
+
+    def remove_empty_elements_fast(self, root, word_count_threshold=5):
+        """
+        Remove elements that fall below the desired word threshold in a single pass from the bottom up.
+        Skips non-element nodes like HtmlComment and bypasses certain tags that are allowed to have no content.
+        """
+        bypass_tags = {
+            "a",
+            "img",
+            "br",
+            "hr",
+            "input",
+            "meta",
+            "link",
+            "source",
+            "track",
+            "wbr",
+            "tr",
+            "td",
+            "th",
+        }
+
+        for el in reversed(list(root.iterdescendants())):
+            if not isinstance(el, lhtml.HtmlElement):
+                continue
+
+            if el.tag in bypass_tags:
+                continue
+
+            # Skip elements inside <pre> or <code> tags where whitespace is significant
+            # This preserves whitespace-only spans (e.g., <span class="w"> </span>) in code blocks
+            is_in_code_block = False
+            ancestor = el.getparent()
+            while ancestor is not None:
+                if ancestor.tag in ("pre", "code"):
+                    is_in_code_block = True
+                    break
+                ancestor = ancestor.getparent()
+
+            if is_in_code_block:
+                continue
+
+            text_content = (el.text_content() or "").strip()
+            if (
+                len(text_content.split()) < word_count_threshold
+                and not el.getchildren()
+            ):
+                parent = el.getparent()
+                if parent is not None:
+                    parent.remove(el)
+
+        return root
+
+    def remove_unwanted_attributes_fast(
+        self, root: lhtml.HtmlElement, important_attrs=None, keep_data_attributes=False
+    ) -> lhtml.HtmlElement:
+        """
+        Removes all attributes from each element (including root) except those in `important_attrs`.
+        If `keep_data_attributes=True`, also retain any attribute starting with 'data-'.
+
+        Returns the same root element, mutated in-place, for fluent usage.
+        """
+        if important_attrs is None:
+            important_attrs = set(IMPORTANT_ATTRS)
+
+        # If you want to handle the root as well, use 'include_self=True'
+        # so you don't miss attributes on the top-level element.
+        # Manually include the root, then all its descendants
+        for el in chain((root,), root.iterdescendants()):
+            # We only remove attributes on HtmlElement nodes, skip comments or text nodes
+            if not isinstance(el, lhtml.HtmlElement):
+                continue
+
+            old_attribs = dict(el.attrib)
+            new_attribs = {}
+
+            for attr_name, attr_val in old_attribs.items():
+                # If it's an important attribute, keep it
+                if attr_name in important_attrs:
+                    new_attribs[attr_name] = attr_val
+                # Or if keep_data_attributes is True and it's a 'data-*' attribute
+                elif keep_data_attributes and attr_name.startswith("data-"):
+                    new_attribs[attr_name] = attr_val
+
+            # Clear old attributes and set the filtered set
+            el.attrib.clear()
+            el.attrib.update(new_attribs)
+
+        return root
+
+
+    def _scrap(
+        self,
+        url: str,
+        html: str,
+        word_count_threshold: int = MIN_WORD_THRESHOLD,
+        css_selector: str = None,
+        target_elements: List[str] = None,
+        **kwargs,
+    ) -> Dict[str, Any]:
         if not html:
             return None
 
-        # soup = BeautifulSoup(html, 'html.parser')
-        soup = BeautifulSoup(html, 'lxml')
-        body = soup.body
-        
+        success = True
         try:
-            meta = extract_metadata("", soup)
-        except Exception as e:
-            self._log('error', 
-                message="Error extracting metadata: {error}",
-                tag="SCRAPE",
-                params={"error": str(e)}
-            )            
-            # print('Error extracting metadata:', str(e))
-            meta = {}
-        
-        
-        image_description_min_word_threshold = kwargs.get('image_description_min_word_threshold', IMAGE_DESCRIPTION_MIN_WORD_THRESHOLD)
+            doc = lhtml.document_fromstring(html)
+            # Match BeautifulSoup's behavior of using body or full doc
+            # body = doc.xpath('//body')[0] if doc.xpath('//body') else doc
+            body = doc
 
-        for tag in kwargs.get('excluded_tags', []) or []:
-            for el in body.select(tag):
-                el.decompose()
-        
-        if css_selector:
-            selected_elements = body.select(css_selector)
-            if not selected_elements:
-                return {
-                    'markdown': '',
-                    'cleaned_html': '',
-                    'success': True,
-                    'media': {'images': [], 'videos': [], 'audios': []},
-                    'links': {'internal': [], 'external': []},
-                    'metadata': {},
-                    'message': f"No elements found for CSS selector: {css_selector}"
-                }
-                # raise InvalidCSSSelectorError(f"Invalid CSS selector, No elements found for CSS selector: {css_selector}")
-            body = soup.new_tag('div')
-            for el in selected_elements:
-                body.append(el)
-
-        links = {'internal': [], 'external': []}
-        media = {'images': [], 'videos': [], 'audios': []}
-        internal_links_dict = {}
-        external_links_dict = {}
-
-        # Extract meaningful text for media files from closest parent
-        def find_closest_parent_with_useful_text(tag):
-                current_tag = tag
-                while current_tag:
-                    current_tag = current_tag.parent
-                    # Get the text content of the parent tag
-                    if current_tag:
-                        text_content = current_tag.get_text(separator=' ',strip=True)
-                        # Check if the text content has at least word_count_threshold
-                        if len(text_content.split()) >= image_description_min_word_threshold:
-                            return text_content
-                return None
-
-        def process_image_old(img, url, index, total_images):
-                   
+            base_domain = get_base_domain(url)
             
-            #Check if an image has valid display and inside undesired html elements
-            def is_valid_image(img, parent, parent_classes):
-                style = img.get('style', '')
-                src = img.get('src', '')
-                classes_to_check = ['button', 'icon', 'logo']
-                tags_to_check = ['button', 'input']
-                return all([
-                    'display:none' not in style,
-                    src,
-                    not any(s in var for var in [src, img.get('alt', ''), *parent_classes] for s in classes_to_check),
-                    parent.name not in tags_to_check
-                ])
-
-            #Score an image for it's usefulness
-            def score_image_for_usefulness(img, base_url, index, images_count):
-                image_height = img.get('height')
-                height_value, height_unit = parse_dimension(image_height)
-                image_width =  img.get('width')
-                width_value, width_unit = parse_dimension(image_width)
-                image_size = 0 #int(fetch_image_file_size(img,base_url) or 0)
-                image_src = img.get('src','')
-                if "data:image/" in image_src:
-                    image_format = image_src.split(',')[0].split(';')[0].split('/')[1]
-                else:
-                    image_format = os.path.splitext(img.get('src',''))[1].lower()
-                # Remove . from format
-                image_format = image_format.strip('.').split('?')[0]
-                score = 0
-                if height_value:
-                    if height_unit == 'px' and height_value > 150:
-                        score += 1
-                    if height_unit in ['%','vh','vmin','vmax'] and height_value >30:
-                        score += 1
-                if width_value:
-                    if width_unit == 'px' and width_value > 150:
-                        score += 1
-                    if width_unit in ['%','vh','vmin','vmax'] and width_value >30:
-                        score += 1
-                if image_size > 10000:
-                    score += 1
-                if img.get('alt') != '':
-                    score+=1
-                if any(image_format==format for format in ['jpg','png','webp']):
-                    score+=1
-                if index/images_count<0.5:
-                    score+=1
-                return score
-
-            if not is_valid_image(img, img.parent, img.parent.get('class', [])):
-                return None
-                
-            score = score_image_for_usefulness(img, url, index, total_images)
-            if score <= kwargs.get('image_score_threshold', IMAGE_SCORE_THRESHOLD):
-                return None
-
-            base_result = {
-                'src': img.get('src', ''),
-                'data-src': img.get('data-src', ''),
-                'alt': img.get('alt', ''),
-                'desc': find_closest_parent_with_useful_text(img),
-                'score': score,
-                'type': 'image'
-            }
-
-            sources = []
-            srcset = img.get('srcset', '')
-            if srcset:
-                sources = parse_srcset(srcset)
-                if sources:
-                    return [dict(base_result, src=source['url'], width=source['width']) 
-                        for source in sources]
-
-            return [base_result]  # Always return a list
-
-        def process_image(img, url, index, total_images):
-            parse_srcset = lambda s: [{'url': u.strip().split()[0], 'width': u.strip().split()[-1].rstrip('w') 
-                          if ' ' in u else None} 
-                         for u in [f"http{p}" for p in s.split("http") if p]]
-            
-            # Constants for checks
-            classes_to_check = frozenset(['button', 'icon', 'logo'])
-            tags_to_check = frozenset(['button', 'input'])
-            
-            # Pre-fetch commonly used attributes
-            style = img.get('style', '')
-            alt = img.get('alt', '')
-            src = img.get('src', '')
-            data_src = img.get('data-src', '')
-            width = img.get('width')
-            height = img.get('height')
-            parent = img.parent
-            parent_classes = parent.get('class', [])
-
-            # Quick validation checks
-            if ('display:none' in style or
-                parent.name in tags_to_check or
-                any(c in cls for c in parent_classes for cls in classes_to_check) or
-                any(c in src for c in classes_to_check) or
-                any(c in alt for c in classes_to_check)):
-                return None
-
-            # Quick score calculation
-            score = 0
-            if width and width.isdigit():
-                width_val = int(width)
-                score += 1 if width_val > 150 else 0
-            if height and height.isdigit():
-                height_val = int(height)
-                score += 1 if height_val > 150 else 0
-            if alt:
-                score += 1
-            score += index/total_images < 0.5
-            
-            image_format = ''
-            if "data:image/" in src:
-                image_format = src.split(',')[0].split(';')[0].split('/')[1].split(';')[0]
-            else:
-                image_format = os.path.splitext(src)[1].lower().strip('.').split('?')[0]
-            
-            if image_format in ('jpg', 'png', 'webp', 'avif'):
-                score += 1
-
-            if score <= kwargs.get('image_score_threshold', IMAGE_SCORE_THRESHOLD):
-                return None
-
-            # Use set for deduplication
-            unique_urls = set()
-            image_variants = []
-            
-            # Generate a unique group ID for this set of variants
-            group_id = index 
-            
-            # Base image info template
-            base_info = {
-                'alt': alt,
-                'desc': find_closest_parent_with_useful_text(img),
-                'score': score,
-                'type': 'image',
-                'group_id': group_id # Group ID for this set of variants
-            }
-
-            # Inline function for adding variants
-            def add_variant(src, width=None):
-                if src and not src.startswith('data:') and src not in unique_urls:
-                    unique_urls.add(src)
-                    image_variants.append({**base_info, 'src': src, 'width': width})
-
-            # Process all sources
-            add_variant(src)
-            add_variant(data_src)
-            
-            # Handle srcset and data-srcset in one pass
-            for attr in ('srcset', 'data-srcset'):
-                if value := img.get(attr):
-                    for source in parse_srcset(value):
-                        add_variant(source['url'], source['width'])
-
-            # Quick picture element check
-            if picture := img.find_parent('picture'):
-                for source in picture.find_all('source'):
-                    if srcset := source.get('srcset'):
-                        for src in parse_srcset(srcset):
-                            add_variant(src['url'], src['width'])
-
-            # Framework-specific attributes in one pass
-            for attr, value in img.attrs.items():
-                if attr.startswith('data-') and ('src' in attr or 'srcset' in attr) and 'http' in value:
-                    add_variant(value)
-
-            return image_variants if image_variants else None
-
-        def remove_unwanted_attributes(element, important_attrs, keep_data_attributes=False):
-            attrs_to_remove = []
-            for attr in element.attrs:
-                if attr not in important_attrs:
-                    if keep_data_attributes:
-                        if not attr.startswith('data-'):
-                            attrs_to_remove.append(attr)
-                    else:
-                        attrs_to_remove.append(attr)
-            
-            for attr in attrs_to_remove:
-                del element[attr]
-        
-        def process_element(element: element.PageElement) -> bool:
-            try:
-                if isinstance(element, NavigableString):
-                    if isinstance(element, Comment):
-                        element.extract()
-                    return False
-                
-                # if element.name == 'img':
-                #     process_image(element, url, 0, 1)
-                #     return True
-
-                if element.name in ['script', 'style', 'link', 'meta', 'noscript']:
-                    element.decompose()
-                    return False
-
-                keep_element = False
-                
-                exclude_social_media_domains = SOCIAL_MEDIA_DOMAINS + kwargs.get('exclude_social_media_domains', [])
-                exclude_social_media_domains = list(set(exclude_social_media_domains))
-                
+            # Extract page context for link scoring (if enabled) - do this BEFORE any removals
+            page_context = None
+            if kwargs.get("score_links", False):
                 try:
-                    if element.name == 'a' and element.get('href'):
-                        href = element.get('href', '').strip()
-                        if not href:  # Skip empty hrefs
-                            return False
-                            
-                        url_base = url.split('/')[2]
-                        
-                        # Normalize the URL
-                        try:
-                            normalized_href = normalize_url(href, url)
-                        except ValueError as e:
-                            # logging.warning(f"Invalid URL format: {href}, Error: {str(e)}")
-                            return False
-                            
-                        link_data = {
-                            'href': normalized_href,
-                            'text': element.get_text().strip(),
-                            'title': element.get('title', '').strip()
-                        }
-                        
-                        # Check for duplicates and add to appropriate dictionary
-                        is_external = is_external_url(normalized_href, url_base)
-                        if is_external:
-                            if normalized_href not in external_links_dict:
-                                external_links_dict[normalized_href] = link_data
-                        else:
-                            if normalized_href not in internal_links_dict:
-                                internal_links_dict[normalized_href] = link_data
-                                
-                        keep_element = True
-                        
-                        # Handle external link exclusions
-                        if is_external:
-                            if kwargs.get('exclude_external_links', False):
-                                element.decompose()
-                                return False
-                            elif kwargs.get('exclude_social_media_links', False):
-                                if any(domain in normalized_href.lower() for domain in exclude_social_media_domains):
-                                    element.decompose()
-                                    return False
-                            elif kwargs.get('exclude_domains', []):
-                                if any(domain in normalized_href.lower() for domain in kwargs.get('exclude_domains', [])):
-                                    element.decompose()
-                                    return False
-                                    
-                except Exception as e:
-                    raise Exception(f"Error processing links: {str(e)}")
-
-                try:
-                    if element.name == 'img':
-                        potential_sources = ['src', 'data-src', 'srcset' 'data-lazy-src', 'data-original']
-                        src = element.get('src', '')
-                        while not src and potential_sources:
-                            src = element.get(potential_sources.pop(0), '')
-                        if not src:
-                            element.decompose()
-                            return False
-                        
-                        # If it is srcset pick up the first image
-                        if 'srcset' in element.attrs:
-                            src = element.attrs['srcset'].split(',')[0].split(' ')[0]
-                            
-                        # Check flag if we should remove external images
-                        if kwargs.get('exclude_external_images', False):
-                            src_url_base = src.split('/')[2]
-                            url_base = url.split('/')[2]
-                            if url_base not in src_url_base:
-                                element.decompose()
-                                return False
-                            
-                        if not kwargs.get('exclude_external_images', False) and kwargs.get('exclude_social_media_links', False):
-                            src_url_base = src.split('/')[2]
-                            url_base = url.split('/')[2]
-                            if any(domain in src for domain in exclude_social_media_domains):
-                                element.decompose()
-                                return False
-                            
-                        # Handle exclude domains
-                        if kwargs.get('exclude_domains', []):
-                            if any(domain in src for domain in kwargs.get('exclude_domains', [])):
-                                element.decompose()
-                                return False
-                        
-                        return True  # Always keep image elements
-                except Exception as e:
-                    raise "Error processing images"
-                
-                
-                # Check if flag to remove all forms is set
-                if kwargs.get('remove_forms', False) and element.name == 'form':
-                    element.decompose()
-                    return False
-                
-                if element.name in ['video', 'audio']:
-                    media[f"{element.name}s"].append({
-                        'src': element.get('src'),
-                        'alt': element.get('alt'),
-                        'type': element.name,
-                        'description': find_closest_parent_with_useful_text(element)
-                    })
-                    source_tags = element.find_all('source')
-                    for source_tag in source_tags:
-                        media[f"{element.name}s"].append({
-                        'src': source_tag.get('src'),
-                        'alt': element.get('alt'),
-                        'type': element.name,
-                        'description': find_closest_parent_with_useful_text(element)
-                    })
-                    return True  # Always keep video and audio elements
-
-                if element.name in ONLY_TEXT_ELIGIBLE_TAGS:
-                    if kwargs.get('only_text', False):
-                        element.replace_with(element.get_text())
-
-                try:
-                    remove_unwanted_attributes(element, IMPORTANT_ATTRS, kwargs.get('keep_data_attributes', False))
-                except Exception as e:
-                    # print('Error removing unwanted attributes:', str(e))
-                    self._log('error',
-                        message="Error removing unwanted attributes: {error}",
-                        tag="SCRAPE",
-                        params={"error": str(e)}
-                    )
-                # Process children
-                for child in list(element.children):
-                    if isinstance(child, NavigableString) and not isinstance(child, Comment):
-                        if len(child.strip()) > 0:
-                            keep_element = True
-                    else:
-                        if process_element(child):
-                            keep_element = True
+                    # Extract title
+                    title_elements = doc.xpath('//title')
+                    page_title = title_elements[0].text_content() if title_elements else ""
                     
-
-                # Check word count
-                if not keep_element:
-                    word_count = len(element.get_text(strip=True).split())
-                    keep_element = word_count >= word_count_threshold
-
-                if not keep_element:
-                    element.decompose()
-
-                return keep_element
-            except Exception as e:
-                # print('Error processing element:', str(e))
-                self._log('error',
-                    message="Error processing element: {error}",
-                    tag="SCRAPE",
-                    params={"error": str(e)}
-                )                
-                return False
-       
-        process_element(body)
-        
-        # Update the links dictionary with unique links
-        links['internal'] = list(internal_links_dict.values())
-        links['external'] = list(external_links_dict.values())
-
-        # # Process images using ThreadPoolExecutor
-        imgs = body.find_all('img')
-        
-        # For test we use for loop instead of thread
-        media['images'] = [
-            img for result in (process_image(img, url, i, len(imgs)) 
-                            for i, img in enumerate(imgs))
-            if result is not None
-            for img in result
-        ]
-
-        def flatten_nested_elements(node):
-            if isinstance(node, NavigableString):
-                return node
-            if len(node.contents) == 1 and isinstance(node.contents[0], element.Tag) and node.contents[0].name == node.name:
-                return flatten_nested_elements(node.contents[0])
-            node.contents = [flatten_nested_elements(child) for child in node.contents]
-            return node
-
-        body = flatten_nested_elements(body)
-        base64_pattern = re.compile(r'data:image/[^;]+;base64,([^"]+)')
-        for img in imgs:
-            src = img.get('src', '')
-            if base64_pattern.match(src):
-                # Replace base64 data with empty string
-                img['src'] = base64_pattern.sub('', src)
-                
-        str_body = ""
-        try:
-            str_body = body.encode_contents().decode('utf-8')
-        except Exception as e:
-            # Reset body to the original HTML
-            success = False
-            body = BeautifulSoup(html, 'html.parser')
+                    # Extract headlines
+                    headlines = []
+                    for tag in ['h1', 'h2', 'h3']:
+                        elements = doc.xpath(f'//{tag}')
+                        for el in elements:
+                            text = el.text_content().strip()
+                            if text:
+                                headlines.append(text)
+                    headlines_text = ' '.join(headlines)
+                    
+                    # Extract meta description
+                    meta_desc_elements = doc.xpath('//meta[@name="description"]/@content')
+                    meta_description = meta_desc_elements[0] if meta_desc_elements else ""
+                    
+                    # Create page context
+                    page_context = extract_page_context(page_title, headlines_text, meta_description, url)
+                except Exception:
+                    page_context = {}  # Fail gracefully
             
-            # Create a new div with a special ID
-            error_div = body.new_tag('div', id='crawl4ai_error_message')
-            error_div.string = '''
+            # Early removal of all images if exclude_all_images is set
+            # This is more efficient in lxml as we remove elements before any processing
+            if kwargs.get("exclude_all_images", False):
+                for img in body.xpath('//img'):
+                    if img.getparent() is not None:
+                        img.getparent().remove(img)
+
+            # Add comment removal
+            if kwargs.get("remove_comments", False):
+                comments = body.xpath("//comment()")
+                for comment in comments:
+                    comment.getparent().remove(comment)
+
+            # Handle tag-based removal first
+            excluded_tags = set(kwargs.get("excluded_tags", []) or [])
+            if excluded_tags:
+                for tag in excluded_tags:
+                    for element in body.xpath(f".//{tag}"):
+                        if element.getparent() is not None:
+                            element.getparent().remove(element)
+
+            # Handle CSS selector-based exclusion
+            excluded_selector = kwargs.get("excluded_selector", "")
+            if excluded_selector:
+                try:
+                    for element in body.cssselect(excluded_selector):
+                        if element.getparent() is not None:
+                            element.getparent().remove(element)
+                except Exception as e:
+                    self._log(
+                        "error", f"Error with excluded CSS selector: {str(e)}", "SCRAPE"
+                    )
+
+            # Extract metadata before any content filtering
+            try:
+                meta = extract_metadata_using_lxml(
+                    "", doc
+                )  # Using same function as BeautifulSoup version
+            except Exception as e:
+                self._log("error", f"Error extracting metadata: {str(e)}", "SCRAPE")
+                meta = {}
+
+            content_element = None
+            if target_elements:
+                try:
+                    for_content_targeted_element = []
+                    for target_element in target_elements:
+                        for_content_targeted_element.extend(body.cssselect(target_element))
+                    content_element = lhtml.Element("div")
+                    content_element.extend(copy.deepcopy(for_content_targeted_element))
+                except Exception as e:
+                    self._log("error", f"Error with target element detection: {str(e)}", "SCRAPE")
+                    return None
+            else:
+                content_element = body
+
+            # Remove script and style tags
+            for tag in ["script", "style", "link", "meta", "noscript"]:
+                for element in body.xpath(f".//{tag}"):
+                    if element.getparent() is not None:
+                        element.getparent().remove(element)
+
+            # Handle social media and domain exclusions
+            kwargs["exclude_domains"] = set(kwargs.get("exclude_domains", []))
+            if kwargs.get("exclude_social_media_links", False):
+                kwargs["exclude_social_media_domains"] = set(
+                    kwargs.get("exclude_social_media_domains", [])
+                    + SOCIAL_MEDIA_DOMAINS
+                )
+                kwargs["exclude_domains"].update(kwargs["exclude_social_media_domains"])
+
+            # Process forms if needed
+            if kwargs.get("remove_forms", False):
+                for form in body.xpath(".//form"):
+                    if form.getparent() is not None:
+                        form.getparent().remove(form)
+
+            # Process content
+            media = {"images": [], "videos": [], "audios": [], "tables": []}
+            internal_links_dict = {}
+            external_links_dict = {}
+
+            self._process_element(
+                url,
+                body,
+                media,
+                internal_links_dict,
+                external_links_dict,
+                page_context=page_context,
+                base_domain=base_domain,
+                **kwargs,
+            )
+
+            # Extract tables using the table extraction strategy if provided
+            if 'table' not in excluded_tags:
+                table_extraction = kwargs.get('table_extraction')
+                if table_extraction:
+                    # Pass logger to the strategy if it doesn't have one
+                    if not table_extraction.logger:
+                        table_extraction.logger = self.logger
+                    # Extract tables using the strategy
+                    extracted_tables = table_extraction.extract_tables(body, **kwargs)
+                    media["tables"].extend(extracted_tables)
+
+            # Handle only_text option
+            if kwargs.get("only_text", False):
+                for tag in ONLY_TEXT_ELIGIBLE_TAGS:
+                    for element in body.xpath(f".//{tag}"):
+                        if element.text:
+                            new_text = lhtml.Element("span")
+                            new_text.text = element.text_content()
+                            if element.getparent() is not None:
+                                element.getparent().replace(element, new_text)
+
+            # Clean base64 images
+            for img in body.xpath(".//img[@src]"):
+                src = img.get("src", "")
+                if self.BASE64_PATTERN.match(src):
+                    img.set("src", self.BASE64_PATTERN.sub("", src))
+
+            # Remove empty elements
+            self.remove_empty_elements_fast(body, 1)
+
+            # Remove unneeded attributes
+            self.remove_unwanted_attributes_fast(
+                body, keep_data_attributes=kwargs.get("keep_data_attributes", False)
+            )
+
+            # Generate output HTML
+            cleaned_html = lhtml.tostring(
+                # body,   
+                content_element,
+                encoding="unicode",
+                pretty_print=True,
+                method="html",
+                with_tail=False,
+            ).strip()
+            
+            # Create links dictionary in the format expected by LinkPreview
+            links = {
+                "internal": list(internal_links_dict.values()),
+                "external": list(external_links_dict.values()),
+            }
+            
+            # Extract head content for links if configured
+            link_preview_config = kwargs.get("link_preview_config")
+            if link_preview_config is not None:
+                try:
+                    import asyncio
+                    from .link_preview import LinkPreview
+                    from .models import Links, Link
+                    
+                    verbose = link_preview_config.verbose
+                    
+                    if verbose:
+                        self._log("info", "Starting link head extraction for {internal} internal and {external} external links",
+                                  params={"internal": len(links["internal"]), "external": len(links["external"])}, tag="LINK_EXTRACT")
+                    
+                    # Convert dict links to Link objects
+                    internal_links = [Link(**link_data) for link_data in links["internal"]]
+                    external_links = [Link(**link_data) for link_data in links["external"]]
+                    links_obj = Links(internal=internal_links, external=external_links)
+                    
+                    # Create a config object for LinkPreview
+                    class TempCrawlerRunConfig:
+                        def __init__(self, link_config, score_links):
+                            self.link_preview_config = link_config
+                            self.score_links = score_links
+                    
+                    config = TempCrawlerRunConfig(link_preview_config, kwargs.get("score_links", False))
+                    
+                    # Extract head content (run async operation in sync context)
+                    async def extract_links():
+                        async with LinkPreview(self.logger) as extractor:
+                            return await extractor.extract_link_heads(links_obj, config)
+                    
+                    # Run the async operation
+                    try:
+                        # Check if we're already in an async context
+                        loop = asyncio.get_running_loop()
+                        # If we're in an async context, we need to run in a thread
+                        import concurrent.futures
+                        with concurrent.futures.ThreadPoolExecutor() as executor:
+                            future = executor.submit(asyncio.run, extract_links())
+                            updated_links = future.result()
+                    except RuntimeError:
+                        # No running loop, we can use asyncio.run directly
+                        updated_links = asyncio.run(extract_links())
+                    
+                    # Convert back to dict format
+                    links["internal"] = [link.dict() for link in updated_links.internal]
+                    links["external"] = [link.dict() for link in updated_links.external]
+                    
+                    if verbose:
+                        successful_internal = len([l for l in updated_links.internal if l.head_extraction_status == "valid"])
+                        successful_external = len([l for l in updated_links.external if l.head_extraction_status == "valid"])
+                        self._log("info", "Link head extraction completed: {internal_success}/{internal_total} internal, {external_success}/{external_total} external",
+                                  params={
+                                      "internal_success": successful_internal,
+                                      "internal_total": len(updated_links.internal),
+                                      "external_success": successful_external,
+                                      "external_total": len(updated_links.external)
+                                  }, tag="LINK_EXTRACT")
+                    else:
+                        self._log("info", "Link head extraction completed successfully", tag="LINK_EXTRACT")
+                        
+                except Exception as e:
+                    self._log("error", f"Error during link head extraction: {str(e)}", tag="LINK_EXTRACT")
+                    # Continue with original links if head extraction fails
+            
+            return {
+                "cleaned_html": cleaned_html,
+                "success": success,
+                "media": media,
+                "links": links,
+                "metadata": meta,
+            }
+
+        except Exception as e:
+            self._log("error", f"Error processing HTML: {str(e)}", "SCRAPE")
+            # Create error message in case of failure
+            error_body = lhtml.Element("div")
+            # Use etree.SubElement rather than lhtml.SubElement
+            error_div = etree.SubElement(error_body, "div", id="crawl4ai_error_message")
+            error_div.text = f"""
             Crawl4AI Error: This page is not fully supported.
+            
+            Error Message: {str(e)}
             
             Possible reasons:
             1. The page may have restrictions that prevent crawling.
@@ -648,33 +891,23 @@ class WebScrapingStrategy(ContentScrapingStrategy):
             - Set headless=False to visualize what's happening on the page.
             
             If the issue persists, please check the page's structure and any potential anti-crawling measures.
-            '''
-            
-            # Append the error div to the body
-            body.body.append(error_div)
-            str_body = body.encode_contents().decode('utf-8')
-            
-            print(f"[LOG] 😧 Error: After processing the crawled HTML and removing irrelevant tags, nothing was left in the page. Check the markdown for further details.")
-            self._log('error',
-                message="After processing the crawled HTML and removing irrelevant tags, nothing was left in the page. Check the markdown for further details.",
-                tag="SCRAPE"
+            """
+            cleaned_html = lhtml.tostring(
+                error_body, encoding="unicode", pretty_print=True
             )
+            return {
+                "cleaned_html": cleaned_html,
+                "success": False,
+                "media": {
+                    "images": [],
+                    "videos": [],
+                    "audios": [],
+                    "tables": []
+                },
+                "links": {"internal": [], "external": []},
+                "metadata": {},
+            }
 
-        cleaned_html = str_body.replace('\n\n', '\n').replace('  ', ' ')
 
-        markdown_content = self._generate_markdown_content(
-            cleaned_html=cleaned_html,
-            html=html,
-            url=url,
-            success=success,
-            **kwargs
-        )
-        
-        return {
-            **markdown_content,
-            'cleaned_html': cleaned_html,
-            'success': success,
-            'media': media,
-            'links': links,
-            'metadata': meta
-        }
+# Backward compatibility alias
+WebScrapingStrategy = LXMLWebScrapingStrategy
